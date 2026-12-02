@@ -65,6 +65,8 @@ Optional flags:
 - `--add-dir "<path>"`: Repeatable extra writable directory (`--add-dir`) when using `workspace-write`.
 - `--idle-timeout <seconds>`: Abort only if no output arrives for N seconds (default `900`; `0` disables).
 - `--timeout <seconds>`: Optional total runtime limit (default `0` = unlimited while active).
+- `--zero-cache-min-steps <N>`: Zero-cache circuit breaker step threshold (default `5`; set `0` to disable for models/endpoints without prompt caching). When `step_count >= N`, `tokens.input >= --zero-cache-min-input`, and `cache_read == 0`, the worker aborts immediately (`exit=78`) to prevent burning uncached quota.
+- `--zero-cache-min-input <N>`: Minimum cumulative uncached input tokens before the zero-cache circuit breaker trips (default `100000`).
 
 ### Parallel Multi-Worker Dispatch (多 DSH 并发派发)
 When a user's request can be decomposed into independent sub-tasks (e.g., disjoint modules/files, independent test suites, or parallel read-only codebase/log investigations), proactively propose a parallel split during planning and dispatch **2–6 workers concurrently** (cap: 6 per round) to save wall-clock time:

@@ -45,6 +45,9 @@ DESKTOP_DSH_CANDIDATES = tuple(
 MAX_META_HISTORY = 30
 MAX_TASK_PROMPT_CHARS = 65536
 LIVE_SYNC_INTERVAL_SEC = 0.25
+DEFAULT_ZERO_CACHE_MIN_STEPS = 5
+DEFAULT_ZERO_CACHE_MIN_INPUT = 100_000
+ZERO_CACHE_ABORT_EXIT_CODE = 78
 
 
 @dataclass
@@ -60,6 +63,7 @@ class WorkerStats:
     non_json: list[str] = field(default_factory=list)
     stderr_lines: list[str] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
+    abort_reason: str | None = None
     step_count: int = 0
     turn_count: int = 0
     event_seq: int = 0
@@ -121,6 +125,25 @@ def compute_metrics(stats: WorkerStats) -> dict[str, Any]:
         "last_step_tps": round(stats.last_step_tps, 2) if stats.last_step_tps is not None else None,
         "cache_hit_rate": round(cache_hit_rate, 2) if cache_hit_rate is not None else None,
     }
+
+
+def check_zero_cache_breaker(
+    stats: WorkerStats,
+    min_steps: int = DEFAULT_ZERO_CACHE_MIN_STEPS,
+    min_input: int = DEFAULT_ZERO_CACHE_MIN_INPUT,
+) -> str | None:
+    """Return an abort reason when sustained zero cache hits indicate broken upstream prompt caching."""
+    if min_steps <= 0 or min_input <= 0:
+        return None
+    in_tok = int(stats.tokens.get("input") or 0)
+    cr_tok = int(stats.tokens.get("cache_read") or 0)
+    cw_tok = int(stats.tokens.get("cache_write") or 0)
+    if stats.step_count >= min_steps and in_tok >= min_input and cr_tok == 0 and cw_tok == 0:
+        return (
+            f"连续 {stats.step_count} 步累计输入 {in_tok:,} tokens（>= {min_input:,}）但缓存命中仍为 0，"
+            "判定上游 Prompt Cache 失效，已自动熔断止损（如需对无缓存模型关闭保护，可传 --zero-cache-min-steps 0）"
+        )
+    return None
 
 
 def format_event_hms(event: dict[str, Any]) -> str:
@@ -1013,6 +1036,7 @@ def stream_worker(
                 "last_tool": stats.tools[-1] if stats.tools else None,
                 "reasonings": list(stats.reasonings[-30:]),
                 "errors": list(stats.errors[-30:]),
+                "abort_reason": stats.abort_reason,
                 "live_reasoning": "" if ended_ms else stats.live_reasoning,
                 "live_text": "" if ended_ms else stats.live_text,
                 "task_file": str(Path(args.task_file).resolve()) if args.task_file else None,
@@ -1134,12 +1158,34 @@ def stream_worker(
         stdin_thread.start()
         stderr_thread.start()
 
+        zero_cache_min_steps = int(getattr(args, "zero_cache_min_steps", DEFAULT_ZERO_CACHE_MIN_STEPS))
+        zero_cache_min_input = int(getattr(args, "zero_cache_min_input", DEFAULT_ZERO_CACHE_MIN_INPUT))
         last_throttled_sync = 0.0
         try:
             if proc.stdout:
                 for raw_line in proc.stdout:
                     reset_idle_timer()
                     immediate, throttled = handle_stdout_line(raw_line, stats, raw_fh, progress_fh, lock)
+                    breaker_msg = (
+                        check_zero_cache_breaker(stats, zero_cache_min_steps, zero_cache_min_input)
+                        if not stats.abort_reason
+                        else None
+                    )
+                    if breaker_msg:
+                        with lock:
+                            stats.abort_reason = breaker_msg
+                            stats.errors.append(
+                                {
+                                    "time": now_hms(),
+                                    "step": stats.step_count,
+                                    "type": "zero_cache_circuit_breaker",
+                                    "message": breaker_msg,
+                                }
+                            )
+                        emit_progress(progress_fh, lock, f"[circuit-breaker] {breaker_msg}")
+                        sync_meta("error", exit_code=ZERO_CACHE_ABORT_EXIT_CODE)
+                        terminate_process_tree(proc)
+                        break
                     now = time.monotonic()
                     if immediate or (throttled and now - last_throttled_sync >= LIVE_SYNC_INTERVAL_SEC):
                         last_throttled_sync = now
@@ -1171,6 +1217,10 @@ def stream_worker(
             final_code = 130
             final_key = "stopped"
             final_status = "STOPPED"
+        elif stats.abort_reason:
+            final_code = ZERO_CACHE_ABORT_EXIT_CODE
+            final_key = "error"
+            final_status = "ABORTED (zero-cache)"
         elif timed_out:
             final_code = 124
             final_key = "timeout"
@@ -1265,6 +1315,18 @@ def main() -> int:
         default=0,
         help="Optional hard total runtime limit in seconds (default: 0 = unlimited while active).",
     )
+    parser.add_argument(
+        "--zero-cache-min-steps",
+        type=int,
+        default=DEFAULT_ZERO_CACHE_MIN_STEPS,
+        help="Zero-cache circuit breaker: abort when step >= N with 0 cache hits and input >= --zero-cache-min-input (default: 5; 0 disables).",
+    )
+    parser.add_argument(
+        "--zero-cache-min-input",
+        type=int,
+        default=DEFAULT_ZERO_CACHE_MIN_INPUT,
+        help="Zero-cache circuit breaker: minimum cumulative uncached input tokens before tripping (default: 100000).",
+    )
     parser.add_argument("--raw-log", help="Optional path to save the raw NDJSON event log.")
     parser.add_argument("--progress-file", help="Optional path to write live human-readable progress log.")
     args = parser.parse_args()
@@ -1319,10 +1381,19 @@ def main() -> int:
     )
 
     tk = stats.tokens
-    status_label = "TIMEOUT" if timed_out else ("OK" if returncode == 0 else f"ERROR (exit={returncode})")
+    if stats.abort_reason:
+        status_label = "ABORTED (zero-cache)"
+    elif timed_out:
+        status_label = "TIMEOUT"
+    elif returncode == 0:
+        status_label = "OK"
+    else:
+        status_label = f"ERROR (exit={returncode})"
 
     print("\n=== DSH Worker Summary ===")
     print(f"Status: {status_label}")
+    if stats.abort_reason:
+        print(f"AbortReason: {stats.abort_reason}")
     if stats.errors:
         print(f"MidRunErrors ({len(stats.errors)}):")
         for item in stats.errors:

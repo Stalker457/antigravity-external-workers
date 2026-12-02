@@ -58,6 +58,8 @@ Optional flags:
 - `--file "<path>"`: Attach key reference files (repeatable).
 - `--idle-timeout <seconds>`: Abort only if no output arrives for N seconds (default `900`; `0` disables).
 - `--timeout <seconds>`: Optional total runtime limit (default `0` = unlimited while active).
+- `--zero-cache-min-steps <N>`: Zero-cache circuit breaker step threshold (default `5`; set `0` to disable for models/endpoints without prompt caching). When `step_count >= N`, `tokens.input >= --zero-cache-min-input`, and `cache_read == 0`, the worker aborts immediately (`exit=78`) to prevent burning uncached quota.
+- `--zero-cache-min-input <N>`: Minimum cumulative uncached input tokens before the zero-cache circuit breaker trips (default `100000`).
 - `--server "<url>"`: Connect to a running `opencode serve` instance instead of `--standalone`.
 
 ### Parallel Multi-Worker Dispatch (多 Worker 并发派发)

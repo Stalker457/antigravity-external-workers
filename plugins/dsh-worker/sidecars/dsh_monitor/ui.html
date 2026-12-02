@@ -341,6 +341,14 @@
       color: #c084fc;
       font-weight: 700;
     }
+    .pill.breaker-alert {
+      border-color: rgba(239, 68, 68, 0.65);
+      background: rgba(239, 68, 68, 0.16);
+    }
+    .pill.breaker-alert .v {
+      color: #ef4444;
+      font-weight: 700;
+    }
 
     /* Tabs */
     .tabs {
@@ -672,10 +680,13 @@
       if (body.startsWith('[output]')) {
         return { ts, badge: 'OUT', cls: 'b-out', text: body.slice(8).trim() };
       }
+      if (body.startsWith('[circuit-breaker]')) {
+        return { ts, badge: 'BREAKER', cls: 'b-err', text: body.slice(17).trim() };
+      }
       if (body.startsWith('[stopped]')) {
         return { ts, badge: 'STOP', cls: 'b-err', text: body.slice(9).trim() || '已手动停止' };
       }
-      if (body.startsWith('[stderr]') || body.startsWith('[timeout]') || body.includes('ERROR')) {
+      if (body.startsWith('[stderr]') || body.startsWith('[timeout]') || body.startsWith('[error]') || body.includes('ERROR') || body.includes('ABORTED')) {
         return { ts, badge: 'ERR', cls: 'b-err', text: body };
       }
       return { ts, badge: 'INFO', cls: 'b-info', text: body };
@@ -900,6 +911,9 @@
         { k: '缓存命中', v: cacheHitStr, title: cacheHitTitle },
         { k: '输出速度', v: tpsStr, title: tpsTitle },
       ];
+      if (s.abort_reason) {
+        pills.push({ k: '熔断保护', v: '零缓存已熔断', extraCls: 'breaker-alert', title: s.abort_reason });
+      }
       if (s.session_id) {
         pills.push({ k: 'Session', v: s.session_id, copy: s.session_id });
       }
