@@ -432,6 +432,7 @@
     .b-done  { background: rgba(34, 197, 94, 0.16); color: #22c55e; }
     .b-out   { background: rgba(14, 165, 233, 0.18); color: #0ea5e9; }
     .b-err   { background: rgba(239, 68, 68, 0.18); color: #ef4444; }
+    .b-retry { background: rgba(245, 158, 11, 0.18); color: #f59e0b; }
     .b-info  { background: var(--muted-bg); color: var(--fg-muted); }
 
     .think-card {
@@ -679,6 +680,9 @@
       }
       if (body.startsWith('[output]')) {
         return { ts, badge: 'OUT', cls: 'b-out', text: body.slice(8).trim() };
+      }
+      if (body.startsWith('[retry]')) {
+        return { ts, badge: 'RETRY', cls: 'b-retry', text: body.slice(7).trim() };
       }
       if (body.startsWith('[circuit-breaker]')) {
         return { ts, badge: 'BREAKER', cls: 'b-err', text: body.slice(17).trim() };

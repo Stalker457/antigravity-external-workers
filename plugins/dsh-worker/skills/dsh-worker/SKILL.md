@@ -67,6 +67,7 @@ Optional flags:
 - `--timeout <seconds>`: Optional total runtime limit (default `0` = unlimited while active).
 - `--zero-cache-min-steps <N>`: Zero-cache circuit breaker step threshold (default `5`; set `0` to disable for models/endpoints without prompt caching). When `step_count >= N`, `tokens.input >= --zero-cache-min-input`, and `cache_read == 0`, the worker aborts immediately (`exit=78`) to prevent burning uncached quota.
 - `--zero-cache-min-input <N>`: Minimum cumulative uncached input tokens before the zero-cache circuit breaker trips (default `100000`).
+- `--max-retries <N>`: Automatic in-session resume retries on transient upstream/gateway errors such as `PI_AI_ERROR` (`invalid response. Retry shortly.`), `502`/`503`/`504`, or connection resets (default `3` with `5s → 10s → 20s` backoff; set `0` to disable). Never retries auth/quota/context-window/zero-cache-breaker failures.
 
 ### Parallel Multi-Worker Dispatch (多 DSH 并发派发)
 When a user's request can be decomposed into independent sub-tasks (e.g., disjoint modules/files, independent test suites, or parallel read-only codebase/log investigations), proactively propose a parallel split during planning and dispatch **2–6 workers concurrently** (cap: 6 per round) to save wall-clock time:

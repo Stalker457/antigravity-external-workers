@@ -48,6 +48,26 @@ LIVE_SYNC_INTERVAL_SEC = 0.25
 DEFAULT_ZERO_CACHE_MIN_STEPS = 5
 DEFAULT_ZERO_CACHE_MIN_INPUT = 100_000
 ZERO_CACHE_ABORT_EXIT_CODE = 78
+DEFAULT_MAX_RETRIES = 3
+RETRY_BACKOFF_SECONDS = (5.0, 10.0, 20.0)
+AUTO_RESUME_PROMPT = (
+    "上一步执行因上游接口瞬时错误中断。"
+    "请先检查当前工作区进度，直接从中断处继续完成原任务，不要重复已经完成的修改；"
+    "全部完成后按原任务书要求做最终验证并汇报。"
+)
+FATAL_NON_RETRYABLE_RE = re.compile(
+    r"\b(?:AUTH|INVALID_REQUEST|CONTEXT_WINDOW_EXCEEDED|QUOTA_EXCEEDED|400|401|403|413|429)\b"
+    r"|insufficient_quota|exceeded your current quota|rate[\s_-]?limit",
+    re.IGNORECASE,
+)
+TRANSIENT_RETRYABLE_RE = re.compile(
+    r"retry shortly|invalid response|bad gateway|service unavailable|temporarily unavailable"
+    r"|overloaded|gateway timeout|internal server error|\b50[0234]\b"
+    r"|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|fetch failed"
+    r"|other side closed|premature close|stream ended (?:before|without)"
+    r"|\b(?:SERVER|TRANSPORT|TIMEOUT)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -64,6 +84,7 @@ class WorkerStats:
     stderr_lines: list[str] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
     abort_reason: str | None = None
+    retry_count: int = 0
     step_count: int = 0
     turn_count: int = 0
     event_seq: int = 0
@@ -144,6 +165,46 @@ def check_zero_cache_breaker(
             "判定上游 Prompt Cache 失效，已自动熔断止损（如需对无缓存模型关闭保护，可传 --zero-cache-min-steps 0）"
         )
     return None
+
+
+def is_retryable_transient_failure(
+    attempt_errors: list[dict[str, Any]],
+    attempt_stderr: list[str],
+) -> tuple[bool, str]:
+    """Return (True, reason) when an attempt failed due to a transient upstream/gateway error."""
+    fragments: list[str] = []
+    for item in attempt_errors:
+        err_type = str(item.get("type") or "").strip()
+        err_msg = str(item.get("message") or "").strip()
+        combined = f"{err_type}: {err_msg}".strip(": ")
+        if combined:
+            fragments.append(combined)
+    for line in attempt_stderr:
+        cleaned = str(line).strip()
+        if cleaned:
+            fragments.append(cleaned)
+    if not fragments:
+        return False, ""
+    blob = "\n".join(fragments)
+    if FATAL_NON_RETRYABLE_RE.search(blob):
+        return False, ""
+    if TRANSIENT_RETRYABLE_RE.search(blob):
+        summary = fragments[-1]
+        if len(summary) > 180:
+            summary = summary[:180] + "..."
+        return True, summary
+    return False, ""
+
+
+def sleep_with_stop_check(seconds: float, stop_marker: Path) -> bool:
+    """Sleep up to `seconds`, returning False early if the user created `stop_marker`."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if stop_marker.exists():
+            return False
+        remaining = deadline - time.monotonic()
+        time.sleep(min(0.25, max(0.0, remaining)))
+    return not stop_marker.exists()
 
 
 def format_event_hms(event: dict[str, Any]) -> str:
@@ -626,6 +687,7 @@ def build_run_command(
     cli_cmd: list[str],
     args: argparse.Namespace,
     patch_files: list[Path],
+    session_override: str | None = None,
 ) -> list[str]:
     """Construct the `dsh [--patch ...] --profile headless --json` command line.
 
@@ -635,8 +697,9 @@ def build_run_command(
     for pf in patch_files:
         cmd.extend(["--patch", str(pf)])
     cmd.extend(["--profile", "headless", "--json"])
-    if args.session:
-        cmd.extend(["--session-id", args.session])
+    effective_session = session_override if session_override is not None else args.session
+    if effective_session:
+        cmd.extend(["--session-id", effective_session])
     if args.permission_mode:
         cmd.extend(["--permission-mode", args.permission_mode])
     if args.approval_policy:
@@ -1037,6 +1100,7 @@ def stream_worker(
                 "reasonings": list(stats.reasonings[-30:]),
                 "errors": list(stats.errors[-30:]),
                 "abort_reason": stats.abort_reason,
+                "retry_count": stats.retry_count,
                 "live_reasoning": "" if ended_ms else stats.live_reasoning,
                 "live_text": "" if ended_ms else stats.live_text,
                 "task_file": str(Path(args.task_file).resolve()) if args.task_file else None,
@@ -1057,7 +1121,9 @@ def stream_worker(
         temp_patch_file = create_model_patch_file(model_override, patch_info, run_id)
         patch_files.append(temp_patch_file)
 
-    cmd = build_run_command(cli_cmd, args, patch_files)
+    zero_cache_min_steps = int(getattr(args, "zero_cache_min_steps", DEFAULT_ZERO_CACHE_MIN_STEPS))
+    zero_cache_min_input = int(getattr(args, "zero_cache_min_input", DEFAULT_ZERO_CACHE_MIN_INPUT))
+    max_retries = max(0, int(getattr(args, "max_retries", DEFAULT_MAX_RETRIES)))
 
     with (
         raw_path.open("w", encoding="utf-8", errors="replace") as raw_fh,
@@ -1103,48 +1169,6 @@ def stream_worker(
                 idle_timer.daemon = True
                 idle_timer.start()
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(workdir),
-            env=run_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-        cli_pid = proc.pid
-        job_obj.assign_pid(cli_pid)
-        sync_meta("running")
-
-        def write_stdin() -> None:
-            try:
-                if proc and proc.stdin:
-                    proc.stdin.write(prompt)
-                    proc.stdin.close()
-            except OSError:
-                pass
-
-        def drain_stderr() -> None:
-            if not proc or not proc.stderr:
-                return
-            for err_line in proc.stderr:
-                cleaned = err_line.rstrip("\r\n")
-                with lock:
-                    raw_fh.write(f"[STDERR] {cleaned}\n")
-                    raw_fh.flush()
-                if cleaned:
-                    reset_idle_timer()
-                    # Ignore benign dsh diagnostic lines like `dsh: reasoning: ...` when counting fatal stderr.
-                    if not cleaned.startswith("dsh: reasoning:"):
-                        with lock:
-                            stats.stderr_lines.append(cleaned)
-                    emit_progress(progress_fh, lock, f"[stderr] {cleaned[:200]}", echo_stdout=False)
-
-        stdin_thread = threading.Thread(target=write_stdin, daemon=True)
-        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
         if max_timeout > 0:
             max_timer = threading.Timer(
                 max_timeout,
@@ -1154,43 +1178,147 @@ def stream_worker(
             max_timer.daemon = True
             max_timer.start()
 
-        reset_idle_timer()
-        stdin_thread.start()
-        stderr_thread.start()
-
-        zero_cache_min_steps = int(getattr(args, "zero_cache_min_steps", DEFAULT_ZERO_CACHE_MIN_STEPS))
-        zero_cache_min_input = int(getattr(args, "zero_cache_min_input", DEFAULT_ZERO_CACHE_MIN_INPUT))
-        last_throttled_sync = 0.0
+        returncode = 1
+        was_stopped = False
+        was_recovered = False
         try:
-            if proc.stdout:
-                for raw_line in proc.stdout:
-                    reset_idle_timer()
-                    immediate, throttled = handle_stdout_line(raw_line, stats, raw_fh, progress_fh, lock)
-                    breaker_msg = (
-                        check_zero_cache_breaker(stats, zero_cache_min_steps, zero_cache_min_input)
-                        if not stats.abort_reason
-                        else None
-                    )
-                    if breaker_msg:
+            for attempt in range(max_retries + 1):
+                if attempt > 0:
+                    with lock:
+                        stats.live_reasoning = ""
+                        stats.live_text = ""
+                        stats.pending_tools.clear()
+                        stats.step_start_mono = None
+                        stats.step_gen_end_mono = None
+                        stats.final_text = ""
+                    resume_session = stats.session_id or args.session
+                    attempt_prompt = AUTO_RESUME_PROMPT if resume_session else prompt
+                    cmd = build_run_command(cli_cmd, args, patch_files, session_override=resume_session)
+                else:
+                    attempt_prompt = prompt
+                    cmd = build_run_command(cli_cmd, args, patch_files)
+
+                attempt_err_start = len(stats.errors)
+                attempt_stderr_start = len(stats.stderr_lines)
+
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(workdir),
+                    env=run_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+                cli_pid = proc.pid
+                job_obj.assign_pid(cli_pid)
+                sync_meta("running")
+
+                def write_stdin(current_proc: subprocess.Popen[str] = proc, text_in: str = attempt_prompt) -> None:
+                    try:
+                        if current_proc and current_proc.stdin:
+                            current_proc.stdin.write(text_in)
+                            current_proc.stdin.close()
+                    except OSError:
+                        pass
+
+                def drain_stderr(current_proc: subprocess.Popen[str] = proc) -> None:
+                    if not current_proc or not current_proc.stderr:
+                        return
+                    for err_line in current_proc.stderr:
+                        cleaned = err_line.rstrip("\r\n")
                         with lock:
-                            stats.abort_reason = breaker_msg
-                            stats.errors.append(
-                                {
-                                    "time": now_hms(),
-                                    "step": stats.step_count,
-                                    "type": "zero_cache_circuit_breaker",
-                                    "message": breaker_msg,
-                                }
+                            raw_fh.write(f"[STDERR] {cleaned}\n")
+                            raw_fh.flush()
+                        if cleaned:
+                            reset_idle_timer()
+                            # Ignore benign dsh diagnostic lines like `dsh: reasoning: ...` when counting fatal stderr.
+                            if not cleaned.startswith("dsh: reasoning:"):
+                                with lock:
+                                    stats.stderr_lines.append(cleaned)
+                            emit_progress(progress_fh, lock, f"[stderr] {cleaned[:200]}", echo_stdout=False)
+
+                stdin_thread = threading.Thread(target=write_stdin, daemon=True)
+                stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+
+                reset_idle_timer()
+                stdin_thread.start()
+                stderr_thread.start()
+
+                last_throttled_sync = 0.0
+                try:
+                    if proc.stdout:
+                        for raw_line in proc.stdout:
+                            reset_idle_timer()
+                            immediate, throttled = handle_stdout_line(raw_line, stats, raw_fh, progress_fh, lock)
+                            breaker_msg = (
+                                check_zero_cache_breaker(stats, zero_cache_min_steps, zero_cache_min_input)
+                                if not stats.abort_reason
+                                else None
                             )
-                        emit_progress(progress_fh, lock, f"[circuit-breaker] {breaker_msg}")
-                        sync_meta("error", exit_code=ZERO_CACHE_ABORT_EXIT_CODE)
-                        terminate_process_tree(proc)
-                        break
-                    now = time.monotonic()
-                    if immediate or (throttled and now - last_throttled_sync >= LIVE_SYNC_INTERVAL_SEC):
-                        last_throttled_sync = now
+                            if breaker_msg:
+                                with lock:
+                                    stats.abort_reason = breaker_msg
+                                    stats.errors.append(
+                                        {
+                                            "time": now_hms(),
+                                            "step": stats.step_count,
+                                            "type": "zero_cache_circuit_breaker",
+                                            "message": breaker_msg,
+                                        }
+                                    )
+                                emit_progress(progress_fh, lock, f"[circuit-breaker] {breaker_msg}")
+                                sync_meta("error", exit_code=ZERO_CACHE_ABORT_EXIT_CODE)
+                                terminate_process_tree(proc)
+                                break
+                            now = time.monotonic()
+                            if immediate or (throttled and now - last_throttled_sync >= LIVE_SYNC_INTERVAL_SEC):
+                                last_throttled_sync = now
+                                sync_meta("running")
+                    returncode = proc.wait()
+                finally:
+                    with timer_lock:
+                        if idle_timer is not None:
+                            idle_timer.cancel()
+                            idle_timer = None
+                    stdin_thread.join(timeout=2)
+                    stderr_thread.join(timeout=2)
+                    proc = None
+
+                with lock:
+                    flush_live_reasoning(stats, progress_fh, lock)
+                    flush_live_text(stats, progress_fh, lock)
+
+                was_stopped = stop_marker.exists()
+                was_recovered = is_recovered_from_transient_error(returncode, was_stopped, timed_out, stats)
+                if was_stopped or stats.abort_reason or timed_out or returncode == 0 or was_recovered:
+                    break
+
+                if attempt < max_retries:
+                    should_retry, retry_reason = is_retryable_transient_failure(
+                        stats.errors[attempt_err_start:],
+                        stats.stderr_lines[attempt_stderr_start:],
+                    )
+                    if should_retry:
+                        delay = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+                        stats.retry_count += 1
+                        resume_session = stats.session_id or args.session
+                        mode_desc = f"续跑原会话 {resume_session}" if resume_session else "重新发起任务"
+                        delay_label = f"{int(delay)}s" if float(delay).is_integer() else f"{delay:.1f}s"
+                        emit_progress(
+                            progress_fh,
+                            lock,
+                            f"[retry] 检测到上游瞬时错误 ({retry_reason})，{delay_label} 后自动进行第 {attempt + 1}/{max_retries} 次重试（{mode_desc}）...",
+                        )
                         sync_meta("running")
-            returncode = proc.wait()
+                        if not sleep_with_stop_check(delay, stop_marker):
+                            was_stopped = True
+                            break
+                        continue
+                break
         finally:
             with timer_lock:
                 finished = True
@@ -1199,20 +1327,13 @@ def stream_worker(
                 if max_timer is not None:
                     max_timer.cancel()
             job_obj.close()
-            stdin_thread.join(timeout=2)
-            stderr_thread.join(timeout=2)
             if temp_patch_file is not None:
                 try:
                     temp_patch_file.unlink(missing_ok=True)
                 except OSError:
                     pass
 
-        with lock:
-            flush_live_reasoning(stats, progress_fh, lock)
-            flush_live_text(stats, progress_fh, lock)
-
-        was_stopped = stop_marker.exists()
-        was_recovered = is_recovered_from_transient_error(returncode, was_stopped, timed_out, stats)
+        was_stopped = was_stopped or stop_marker.exists()
         if was_stopped:
             final_code = 130
             final_key = "stopped"
@@ -1327,6 +1448,12 @@ def main() -> int:
         default=DEFAULT_ZERO_CACHE_MIN_INPUT,
         help="Zero-cache circuit breaker: minimum cumulative uncached input tokens before tripping (default: 100000).",
     )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=DEFAULT_MAX_RETRIES,
+        help="Automatic in-session resume retries on transient upstream errors such as PI_AI_ERROR/502 (default: 3; 0 disables).",
+    )
     parser.add_argument("--raw-log", help="Optional path to save the raw NDJSON event log.")
     parser.add_argument("--progress-file", help="Optional path to write live human-readable progress log.")
     args = parser.parse_args()
@@ -1394,6 +1521,8 @@ def main() -> int:
     print(f"Status: {status_label}")
     if stats.abort_reason:
         print(f"AbortReason: {stats.abort_reason}")
+    if stats.retry_count > 0:
+        print(f"AutoRetries: {stats.retry_count}")
     if stats.errors:
         print(f"MidRunErrors ({len(stats.errors)}):")
         for item in stats.errors:
